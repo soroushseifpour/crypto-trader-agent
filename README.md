@@ -1,90 +1,184 @@
-# Triple-Barrier ML Strategy
+# Crypto Trader Agent
 
-Source code for the **Triple-Barrier Machine Learning** YouTube video by [Jesse](https://jesse.trade).
+A multi-timeframe machine learning trading system for Bitcoin (and other crypto pairs) built on a stacked 3-model architecture. Trains on Binance historical data, applies triple-barrier labeling, and backtests with realistic risk management.
 
-This repository contains a complete end-to-end example of how to build, train, and deploy a machine-learning-powered trading strategy using Jesse built-in ML pipeline, verified against deterministic synthetic data before touching real market data.
+---
+
+## How It Works
+
+Three models are trained independently and stacked together:
+
+```
+TrendJudge4H      — trained on 4-hour candles
+                    predicts macro regime: bullish / sideways / bearish
+
+MomentumScout5M   — trained on 5-minute candles
+                    predicts micro momentum: building / neutral / fading
+
+MetaTrader15M     — trained on 15-minute candles
+                    features: 17 technical indicators
+                            + probabilities from TrendJudge4H
+                            + probabilities from MomentumScout5M
+                    makes the actual trade decision (+1 long / 0 flat / -1 short)
+```
+
+The 15M model does not need to guess the macro trend from short-term data — it receives that judgment directly as a probability from a model trained specifically for 4H trend detection. This is called **model stacking**.
+
+---
+
+## Features
+
+- **Triple-barrier labeling** — labels each bar based on which barrier is hit first: profit target (+1), stop-loss (-1), or time expiry (0)
+- **Binance data via ccxt** — unlimited intraday history (4H / 15M / 5M) with disk caching so data is only downloaded once
+- **3-layer risk management** — position sizing, session limits, portfolio-level circuit breaker
+- **Look-ahead-free backtest** — signals fire at bar close, fill at next bar open
+- **Walk-forward validation** — rolling train/test windows to avoid overfitting
+
+### Risk Management
+
+| Layer | Rule | Default |
+|---|---|---|
+| Position | Fixed-fraction sizing: 1% of balance per trade | `risk_pct = 0.01` |
+| Position | Hard cap: no single trade > 5% of balance | `max_pos_size_pct = 0.05` |
+| Position | Fees + slippage on every fill | 0.10% + 0.05% |
+| Session | Pause entries after 3 consecutive losses | `consec_loss_pause = 3` |
+| Session | No new entries if daily loss exceeds 3% | `daily_loss_limit = 0.03` |
+| Portfolio | Scale position size down as drawdown grows | x1.0 / x0.5 / x0.25 |
+| Portfolio | Halt all trading if equity drops 15% from peak | `max_dd_pct = 0.15` |
+| Portfolio | Skip entries when VIX > 35 (market panic) | `vix_filter = 35.0` |
+
+---
+
+## Project Structure
+
+```
+crypto-trader-agent/
+│
+├── crypto_trader.py              # Main entry point — 3-phase pipeline + backtest
+│
+├── data/
+│   ├── fetcher.py                # ccxt Binance downloader with disk caching
+│   └── cache/                    # Downloaded candles saved here as .npy files
+│
+├── strategies/
+│   ├── TrendJudge4H/             # 4H macro trend model (17 features)
+│   ├── MomentumScout5M/          # 5M micro momentum model (9 features)
+│   └── MetaTrader15M/            # 15M meta-trader (23 features = 17 + 6 probs)
+│
+├── jesse_lite/
+│   ├── research.py               # gather / train / backtest / MTF helpers
+│   ├── strategies.py             # Strategy base class
+│   └── indicators.py             # Technical indicators (ATR, RSI, EMA, etc.)
+│
+├── MULTI_TIMEFRAME.md            # Architecture documentation
+└── RISK_MANAGEMENT.md            # Risk management documentation
+```
 
 ---
 
 ## Prerequisites
 
-You must have **Jesse already installed** before using this repository. Follow the official installation guide here:
-
-**[https://docs.jesse.trade/docs/getting-started/](https://docs.jesse.trade/docs/getting-started/)**
-
----
-
-## What is the Triple-Barrier Method?
-
-The triple-barrier method is a labeling technique for financial time series introduced by Marcos Lopez de Prado in *Advances in Financial Machine Learning*. Instead of labeling a bar based on a fixed future horizon, it labels each observation based on which of three barriers is hit first:
-
-| Barrier | Condition | Label |
-|---|---|---|
-| Upper barrier | Price rises by distance | +1 (profit target) |
-| Lower barrier | Price falls by distance | -1 (stop-loss) |
-| Vertical barrier | N bars elapse | 0 (time expiry) |
-
-The barrier distance is max(ATR * 2, price * 1%), which scales naturally with volatility - wide in volatile markets, tight in quiet ones.
-
----
-
-## Repository Structure
-
-```
-triple-barrier-ml/
-triple_barrier.py              # TDD / validation script (gather -> train -> deploy)
-strategies/
-  TripleBarrierTest/
-    __init__.py                # The strategy itself (gather + deploy modes)
-README.md
+```bash
+pip install ccxt scikit-learn numpy
 ```
 
-### triple_barrier.py - the TDD script
-
-Generates 6 months of synthetic 1-minute candles across 16 deterministic price regimes (4 repetitions of up -> sideways -> down -> sideways) and runs the full pipeline in three phases:
-
-- **Phase 1 - Gather:** Runs the strategy in gather mode to collect triple-barrier-labeled feature samples.
-- **Phase 2 - Train:** Trains a Random Forest classifier and saves model artefacts to strategies/TripleBarrierTest/.
-- **Phase 3 - Deploy:** Runs a full backtest in deploy mode using the saved model to confirm the pipeline produces actual trades.
-
-### strategies/TripleBarrierTest/ - the strategy
-
-A Jesse strategy class that operates in two modes controlled by the ml_mode class variable:
-
-- **gather** - runs the triple-barrier labeling loop in before(), records features and labels, opens no real trades.
-- **deploy** - loads the trained model and enters trades based on ML confidence thresholds, with stop-loss and take-profit mirroring the labeling barriers.
-
-**10 features (all dimensionless):**
-
-| Feature | Description |
-|---|---|
-| adx_centered | (ADX - 25) / 25 - trend strength, centred at the trending threshold |
-| atr_pct | ATR / price - volatility as a fraction of price |
-| ema21_50_ratio | (EMA21 - EMA50) / EMA50 - medium-term trend alignment |
-| ema9_21_ratio | (EMA9 - EMA21) / EMA21 - short-term trend alignment |
-| ema9_dist | (price - EMA9) / EMA9 - stretch from the fast EMA |
-| keltner_pos | Position within the Keltner channel [0..1] |
-| log_return_1 | log(close[-1] / close[-2]) - single-bar momentum |
-| log_return_5 | log(close[-1] / close[-6]) - five-bar momentum |
-| rsi_centered | (RSI - 50) / 50 - RSI scaled to [-1, +1] |
-| supertrend_dist | (price - supertrend) / ATR - ATR-normalised distance from the trend line |
+No Jesse installation required — this project uses a self-contained `jesse_lite` engine.
 
 ---
 
-## Usage
+## Steps to Run
 
-Place the strategies/TripleBarrierTest/ folder inside your Jesse project strategies/ directory, then run the TDD script from your Jesse project root:
+### 1. Clone the repository
 
 ```bash
-python triple_barrier.py
+git clone https://github.com/soroushseifpour/crypto-trader-agent.git
+cd crypto-trader-agent
+```
+
+### 2. Install dependencies
+
+```bash
+pip install ccxt scikit-learn numpy
+```
+
+### 3. Run the full pipeline
+
+```bash
+python crypto_trader.py --mode train
 ```
 
 This will:
-1. Generate synthetic candles and collect labeled samples (gather phase).
-2. Train a Random Forest and save model.pkl, scaler.pkl, and feature_importance.pkl into strategies/TripleBarrierTest/.
-3. Run a deploy-mode backtest to confirm the pipeline produces actual trades.
+1. Download 4H, 15M, and 5M candles from Binance and cache them to `data/cache/`
+2. **Phase A** — train `TrendJudge4H` on 4H bars
+3. **Phase B** — train `MomentumScout5M` on 5M bars
+4. **Phase C** — compute sub-model probabilities, inject them as features, train `MetaTrader15M`
+5. Run a backtest and print results
 
-Once you have verified the pipeline on synthetic data, swap out the synthetic candles for real ones and adapt the strategy to your own setup.
+> **First run:** ~7 minutes for data download (420,000+ bars across 3 timeframes).
+> **All subsequent runs:** data loads from cache in seconds.
+
+### 4. Run backtest only (after models are trained)
+
+```bash
+python crypto_trader.py --mode backtest
+```
+
+### 5. Check how many bars were downloaded
+
+```bash
+python crypto_trader.py --mode data
+```
+
+### 6. Re-download fresh data from Binance
+
+```bash
+python crypto_trader.py --mode train --refresh-cache
+```
+
+---
+
+## CLI Options
+
+| Flag | Default | Description |
+|---|---|---|
+| `--mode` | `train` | `train` = full pipeline, `backtest` = deploy only, `data` = download summary |
+| `--symbol` | `BTC/USDT` | Any Binance pair, e.g. `ETH/USDT` |
+| `--start` | `2022-01-01` | Start date for historical data download |
+| `--balance` | `10000` | Starting capital for the backtest |
+| `--refresh-cache` | off | Force fresh download from Binance, overwrite cache |
+
+---
+
+## Reading the Results
+
+```
+--- Performance
+  Total trades               ...
+  Win rate                   ...
+  Net profit                 $...
+  Sharpe ratio               ...
+  Max drawdown               ...%
+
+--- Risk events
+  Circuit breaker            not triggered / HIT
+  Bars skipped (VIX)         N
+  Bars paused (daily limit)  N
+  Bars paused (consec loss)  N
+```
+
+| Metric | Healthy | Red flag |
+|---|---|---|
+| MCC (printed during training) | > 0.10 | less than 0 means model predicts no better than chance |
+| Win rate | 45-60% | less than 40% |
+| Sharpe ratio | > 0.5 | less than 0 |
+| Max drawdown | < 15% | 15% = circuit breaker fires |
+
+---
+
+## Architecture Docs
+
+- [`MULTI_TIMEFRAME.md`](MULTI_TIMEFRAME.md) — full explanation of the 3-model stacked architecture
+- [`RISK_MANAGEMENT.md`](RISK_MANAGEMENT.md) — all risk management layers and parameter reference
 
 ---
 
