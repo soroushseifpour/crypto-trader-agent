@@ -5,7 +5,38 @@ for the subset used by TripleBarrierTest.
 
 import os
 import pickle
+import warnings
 import numpy as np
+
+
+def predict_proba_stable(model, X: np.ndarray) -> np.ndarray:
+    """
+    Run predict_proba() without re-entering joblib parallelism on every call.
+    Forest inference for tiny batches is faster single-threaded here, and this
+    also avoids the repeated sklearn/joblib warning seen in long tmux runs.
+    """
+    original_n_jobs = getattr(model, "n_jobs", None)
+    changed_n_jobs = False
+
+    if original_n_jobs not in (None, 1):
+        try:
+            model.n_jobs = 1
+            changed_n_jobs = True
+        except Exception:
+            pass
+
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r".*sklearn\.utils\.parallel\.delayed.*",
+                category=UserWarning,
+                module=r"sklearn\.utils\.parallel",
+            )
+            return model.predict_proba(X)
+    finally:
+        if changed_n_jobs:
+            model.n_jobs = original_n_jobs
 
 
 class Strategy:
@@ -102,7 +133,7 @@ class Strategy:
         feat_vec = np.array([[features[k] for k in self._feature_names]])
         scaled   = self._scaler.transform(feat_vec)
         scaled   = np.nan_to_num(scaled, nan=0.0, posinf=0.0, neginf=0.0)
-        proba    = self._model.predict_proba(scaled)[0]
+        proba    = predict_proba_stable(self._model, scaled)[0]
         result   = {int(c): float(p) for c, p in zip(self._model.classes_, proba)}
 
         self._proba_bar    = self.index
