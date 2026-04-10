@@ -19,6 +19,7 @@ from datetime import date as _date
 import numpy as np
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import accuracy_score, matthews_corrcoef
+from jesse_lite.strategies import predict_proba_stable
 
 # ── Backtest execution parameters ─────────────────────────────────────────────
 # These reflect realistic crypto exchange conditions (Binance spot/futures).
@@ -643,19 +644,28 @@ def compute_proba_series(
     strategy._scaler        = scaler
     strategy._feature_names = feature_names
 
-    result = {}
+    timestamps = []
+    feature_rows = []
     for i in range(warmup, len(candles)):
         strategy.candles = candles[: i + 1]
         strategy.index   = i - warmup
 
         features = strategy.ml_features()
-        feat_vec = np.array([[features[k] for k in feature_names]])
-        scaled   = scaler.transform(feat_vec)
-        scaled   = np.nan_to_num(scaled, nan=0.0, posinf=0.0, neginf=0.0)
-        proba    = model.predict_proba(scaled)[0]
-        probs    = {int(c): float(p) for c, p in zip(model.classes_, proba)}
+        feature_rows.append([features[k] for k in feature_names])
+        timestamps.append(int(candles[i, 0]))
 
-        ts = int(candles[i, 0])
+    if not feature_rows:
+        return {}
+
+    feat_matrix = np.asarray(feature_rows, dtype=float)
+    scaled      = scaler.transform(feat_matrix)
+    scaled      = np.nan_to_num(scaled, nan=0.0, posinf=0.0, neginf=0.0)
+    proba_rows  = predict_proba_stable(model, scaled)
+    classes     = [int(c) for c in model.classes_]
+
+    result = {}
+    for ts, proba in zip(timestamps, proba_rows):
+        probs = {cls: float(p) for cls, p in zip(classes, proba)}
         result[ts] = {
             "prob_up":      probs.get( 1, 0.0),
             "prob_dn":      probs.get(-1, 0.0),
