@@ -14,7 +14,7 @@ Candle column layout (Jesse format):
 import bisect
 import os
 import pickle
-from datetime import date as _date
+from datetime import date as _date, datetime as _datetime
 
 import numpy as np
 from sklearn.preprocessing import StandardScaler
@@ -333,11 +333,17 @@ def backtest(config, routes, data_routes,
 
                 if qty > 1e-9:
                     position = {
-                        "dir":    pending_order["dir"],
-                        "entry":  fill,
-                        "stop":   stop,
-                        "target": target,
-                        "qty":    qty,
+                        "dir":           pending_order["dir"],
+                        "entry":         fill,
+                        "stop":          stop,
+                        "target":        target,
+                        "qty":           qty,
+                        "entry_ts":      bar_ts,
+                        "entry_bar_idx": i,
+                        "dd_at_entry":   dd_now,
+                        "prob_up":       pending_order.get("prob_up",      1/3),
+                        "prob_dn":       pending_order.get("prob_dn",      1/3),
+                        "prob_neutral":  pending_order.get("prob_neutral", 1/3),
                     }
 
             pending_order = None
@@ -371,19 +377,29 @@ def backtest(config, routes, data_routes,
                 pnl = gross_pnl - fee
 
                 balance += pnl
+                peak_balance = max(peak_balance, balance)
                 trades.append(pnl)
                 trade_log.append({
-                    "direction":    position["dir"],
-                    "entry_price":  round(position["entry"],  4),
-                    "stop_loss":    round(position["stop"],   4),
-                    "take_profit":  round(position["target"], 4),
-                    "qty":          round(qty,                6),
-                    "size_mult":    round(size_mult,          2),
-                    "gross_pnl":    round(gross_pnl,          4),
-                    "fee":          round(fee,                 4),
-                    "pnl":          round(pnl,                 4),
-                    "result":       "win" if pnl > 0 else "loss",
-                    "balance":      round(balance,             2),
+                    "entry_time":             _datetime.utcfromtimestamp(position["entry_ts"] / 1000).strftime("%Y-%m-%d %H:%M"),
+                    "exit_time":              _datetime.utcfromtimestamp(bar_ts / 1000).strftime("%Y-%m-%d %H:%M"),
+                    "bars_held":              i - position["entry_bar_idx"],
+                    "direction":              position["dir"],
+                    "entry_price":            round(position["entry"],         4),
+                    "exit_price":             round(exit_price,                4),
+                    "stop_loss":              round(position["stop"],          4),
+                    "take_profit":            round(position["target"],        4),
+                    "qty":                    round(qty,                       6),
+                    "size_mult":              round(size_mult,                 2),
+                    "gross_pnl":              round(gross_pnl,                 4),
+                    "fee":                    round(fee,                        4),
+                    "pnl":                    round(pnl,                        4),
+                    "result":                 "win" if pnl > 0 else "loss",
+                    "balance":                round(balance,                    2),
+                    "peak_balance":           round(peak_balance,               2),
+                    "drawdown_at_entry_pct":  round(position["dd_at_entry"] * 100, 4),
+                    "prob_up_at_entry":       round(position["prob_up"],       4),
+                    "prob_dn_at_entry":       round(position["prob_dn"],       4),
+                    "prob_neutral_at_entry":  round(position["prob_neutral"],  4),
                 })
                 position = None
 
@@ -443,19 +459,28 @@ def backtest(config, routes, data_routes,
             strategy._stop_loss   = None
             strategy._take_profit = None
 
+            probs            = strategy.ml_predict_proba()
+            sig_prob_up      = probs.get( 1, 1/3)
+            sig_prob_dn      = probs.get(-1, 1/3)
+            sig_prob_neutral = probs.get( 0, 1/3)
+
             if strategy.should_long():
                 strategy.go_long()
                 b, sl = strategy._buy, strategy._stop_loss
                 if b and sl:
                     dist = abs(b[1] - sl[1])
-                    pending_order = {"dir": "long",  "dist": dist}
+                    pending_order = {"dir": "long",  "dist": dist,
+                                     "prob_up": sig_prob_up, "prob_dn": sig_prob_dn,
+                                     "prob_neutral": sig_prob_neutral}
 
             elif strategy.should_short():
                 strategy.go_short()
                 s, sl = strategy._sell, strategy._stop_loss
                 if s and sl:
                     dist = abs(s[1] - sl[1])
-                    pending_order = {"dir": "short", "dist": dist}
+                    pending_order = {"dir": "short", "dist": dist,
+                                     "prob_up": sig_prob_up, "prob_dn": sig_prob_dn,
+                                     "prob_neutral": sig_prob_neutral}
 
     # ── metrics ───────────────────────────────────────────────────────────────
     total = len(trades)

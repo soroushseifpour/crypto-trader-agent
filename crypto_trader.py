@@ -32,9 +32,11 @@ Options
 """
 
 import argparse
+import csv
 import os
 import pickle
 import sys
+from collections import defaultdict
 from datetime import datetime, timezone
 
 import numpy as np
@@ -264,7 +266,188 @@ def run_backtest(candles_4h: np.ndarray,
 
     result = backtest(config, routes, data_routes, candles_d, warmup_d)
     _print_results(result)
+    _save_reports(result)
     return result
+
+
+def _save_reports(result: dict) -> None:
+    """Write all 5 CSV reports into metrics/ after a backtest run."""
+    os.makedirs("metrics", exist_ok=True)
+    trades = result.get("trades", [])
+
+    if not trades:
+        print("  [reports] No trades recorded — CSVs skipped.")
+        return
+
+    _report_trades(trades)
+    _report_feature_importance()
+    _report_monthly_pnl(trades)
+    _report_win_loss_summary(trades)
+    _report_equity_curve(trades)
+
+    print("\n─── Reports saved to metrics/")
+    print("  trades.csv")
+    print("  feature_importance.csv")
+    print("  monthly_pnl.csv")
+    print("  win_loss_summary.csv")
+    print("  equity_curve.csv")
+
+
+def _report_trades(trades: list) -> None:
+    path = os.path.join("metrics", "trades.csv")
+    fields = [
+        "entry_time", "exit_time", "bars_held", "direction",
+        "entry_price", "exit_price", "stop_loss", "take_profit",
+        "qty", "size_mult", "gross_pnl", "fee", "pnl", "result",
+        "balance", "peak_balance", "drawdown_at_entry_pct",
+        "prob_up_at_entry", "prob_dn_at_entry", "prob_neutral_at_entry",
+    ]
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(trades)
+
+
+def _report_feature_importance() -> None:
+    path = os.path.join("metrics", "feature_importance.csv")
+    rows = []
+    model_dirs = [
+        ("TrendJudge4H",    DIR_4H),
+        ("MomentumScout5M", DIR_5M),
+        ("MetaTrader15M",   DIR_15M),
+    ]
+    for model_name, directory in model_dirs:
+        try:
+            model, _, feats = _load_artifacts(directory)
+            importances = model.feature_importances_
+            ranked = sorted(zip(feats, importances), key=lambda x: -x[1])
+            for rank, (feat, imp) in enumerate(ranked, 1):
+                rows.append({
+                    "model":          model_name,
+                    "feature":        feat,
+                    "importance":     round(float(imp), 6),
+                    "importance_pct": round(float(imp) * 100, 4),
+                    "rank":           rank,
+                })
+        except FileNotFoundError:
+            print(f"  [reports] WARNING: artifacts not found for {model_name} — skipped.")
+
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["model", "feature", "importance", "importance_pct", "rank"])
+        w.writeheader()
+        w.writerows(rows)
+
+
+def _report_monthly_pnl(trades: list) -> None:
+    path = os.path.join("metrics", "monthly_pnl.csv")
+    months: dict = defaultdict(lambda: {
+        "wins": 0, "losses": 0,
+        "gross_profit": 0.0, "gross_loss": 0.0, "total_fees": 0.0,
+    })
+
+    for t in trades:
+        dt  = datetime.strptime(t["entry_time"], "%Y-%m-%d %H:%M")
+        key = (dt.year, dt.month)
+        m   = months[key]
+        if t["result"] == "win":
+            m["wins"]         += 1
+            m["gross_profit"] += t["gross_pnl"]
+        else:
+            m["losses"]    += 1
+            m["gross_loss"] += t["gross_pnl"]   # negative value
+        m["total_fees"] += t["fee"]
+
+    rows = []
+    for (year, month) in sorted(months.keys()):
+        m   = months[(year, month)]
+        n   = m["wins"] + m["losses"]
+        net = m["gross_profit"] + m["gross_loss"] - m["total_fees"]
+        pf  = (m["gross_profit"] / abs(m["gross_loss"])
+               if m["gross_loss"] != 0 else float("inf"))
+        rows.append({
+            "year":          year,
+            "month":         month,
+            "n_trades":      n,
+            "wins":          m["wins"],
+            "losses":        m["losses"],
+            "win_rate":      round(m["wins"] / n, 4) if n > 0 else 0.0,
+            "gross_profit":  round(m["gross_profit"], 4),
+            "gross_loss":    round(m["gross_loss"],   4),
+            "total_fees":    round(m["total_fees"],   4),
+            "net_pnl":       round(net, 4),
+            "profit_factor": round(pf, 4) if pf != float("inf") else "inf",
+        })
+
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=[
+            "year", "month", "n_trades", "wins", "losses",
+            "win_rate", "gross_profit", "gross_loss", "total_fees",
+            "net_pnl", "profit_factor",
+        ])
+        w.writeheader()
+        w.writerows(rows)
+
+
+def _report_win_loss_summary(trades: list) -> None:
+    path = os.path.join("metrics", "win_loss_summary.csv")
+    groups: dict = {"win": [], "loss": []}
+    for t in trades:
+        groups[t["result"]].append(t)
+
+    rows = []
+    for result in ("win", "loss"):
+        group = groups[result]
+        if not group:
+            continue
+        pnls  = [t["pnl"]       for t in group]
+        confs = [max(t["prob_up_at_entry"], t["prob_dn_at_entry"]) for t in group]
+        rows.append({
+            "result":               result,
+            "count":                len(group),
+            "avg_net_pnl":          round(sum(pnls) / len(pnls), 4),
+            "max_net_pnl":          round(max(pnls), 4),
+            "min_net_pnl":          round(min(pnls), 4),
+            "total_net_pnl":        round(sum(pnls), 4),
+            "total_fees":           round(sum(t["fee"] for t in group), 4),
+            "avg_bars_held":        round(sum(t["bars_held"] for t in group) / len(group), 2),
+            "avg_prob_confidence":  round(sum(confs) / len(confs), 4),
+            "avg_size_mult":        round(sum(t["size_mult"] for t in group) / len(group), 4),
+        })
+
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=[
+            "result", "count", "avg_net_pnl", "max_net_pnl", "min_net_pnl",
+            "total_net_pnl", "total_fees", "avg_bars_held",
+            "avg_prob_confidence", "avg_size_mult",
+        ])
+        w.writeheader()
+        w.writerows(rows)
+
+
+def _report_equity_curve(trades: list) -> None:
+    path = os.path.join("metrics", "equity_curve.csv")
+    rows = []
+    for n, t in enumerate(trades, 1):
+        peak = t["peak_balance"]
+        bal  = t["balance"]
+        dd   = round((peak - bal) / peak * 100, 4) if peak > 0 else 0.0
+        rows.append({
+            "trade_n":          n,
+            "timestamp":        t["exit_time"],
+            "balance":          bal,
+            "peak_balance":     peak,
+            "drawdown_pct":     dd,
+            "size_mult_active": t["size_mult"],
+            "result":           t["result"],
+        })
+
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=[
+            "trade_n", "timestamp", "balance", "peak_balance",
+            "drawdown_pct", "size_mult_active", "result",
+        ])
+        w.writeheader()
+        w.writerows(rows)
 
 
 def _print_results(result: dict) -> None:
