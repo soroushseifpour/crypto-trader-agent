@@ -1,0 +1,4 @@
+model,n_features,n_train,n_test,accuracy,mcc,accuracy_pct
+TrendJudge4H,14,628,157,0.6815,0.1237,68.15
+MomentumScout5M,12,17503,4376,0.5514,0.2371,55.14
+MetaTrader15M,20,3532,884,0.6176,0.1297,61.76

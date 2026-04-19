@@ -1,0 +1,2 @@
+run_time,model_backend,confidence_threshold,n_trades,win_rate,net_pnl,net_pct,sharpe,max_dd_pct,avg_net_win,avg_net_loss,realized_rr,total_fees,mcc_4h,mcc_5m,mcc_15m
+2026-04-19 14:41,LightGBM,0.6,730,0.5822,-1501.92,-15.0192,-6.5454,15.024,2.0898,-7.8363,0.2667,1752.64,0.12371099361078053,0.23710542638941956,0.12966689909849294

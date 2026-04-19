@@ -688,6 +688,8 @@ def compute_proba_series(
     timestamps = []
     feature_rows = []
     for i in range(warmup, len(candles)):
+        if i > 0 and i % 50_000 == 0:
+            print(f"    ... {i:,} bars processed")
         strategy.candles = candles[: i + 1]
         strategy.index   = i - warmup
 
