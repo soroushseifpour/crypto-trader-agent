@@ -87,12 +87,6 @@ class TrendJudge4H(Strategy):
                 if c_pvt[i - 1] != 0:
                     pvt_5 += float(np.log(c_pvt[i] / c_pvt[i - 1])) * (v_pvt[i] / avg_vol - 1.0)
 
-        ts  = int(self.candles[-1, 0])
-        ext = self.__class__._ext_data.get(ts, {})
-        vix_norm  = (float(ext.get("vix",    20.0)) - 20.0) / 20.0
-        btc_rs    =  float(ext.get("btc_rs",  0.0))
-        earn_dist =  float(ext.get("days_to_earn", 1.0))
-
         high_arr  = self.candles[:, 3].astype(float)
         low_arr   = self.candles[:, 4].astype(float)
         n_vwap    = min(20, len(closes))
@@ -109,8 +103,6 @@ class TrendJudge4H(Strategy):
         return {
             "adx_centered":    (float(ta.adx(self.candles)) - 25) / 25,
             "atr_pct":         atr / price,
-            "btc_rs":          btc_rs,
-            "earn_dist":       earn_dist,
             "ema21_50_ratio":  (ema21 - ema50) / ema50,
             "ema9_21_ratio":   (ema9  - ema21) / ema21,
             "ema9_dist":       (price - ema9)  / ema9,
@@ -121,7 +113,6 @@ class TrendJudge4H(Strategy):
             "pvt_5":           pvt_5,
             "rsi_centered":    (float(ta.rsi(self.candles)) - 50) / 50,
             "supertrend_dist": (price - ta.supertrend(self.candles).trend) / atr,
-            "vix_norm":        vix_norm,
             "volume_ratio":    volume_ratio,
             "vwap_dist":       vwap_dist,
         }

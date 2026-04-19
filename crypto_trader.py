@@ -33,6 +33,7 @@ Options
 
 import argparse
 import csv
+import json
 import os
 import pickle
 import sys
@@ -40,7 +41,13 @@ from collections import defaultdict
 from datetime import datetime, timezone
 
 import numpy as np
-from sklearn.ensemble import RandomForestClassifier
+
+try:
+    import lightgbm as lgb
+    _ESTIMATOR_BACKEND = "LightGBM"
+except ImportError:
+    from sklearn.ensemble import RandomForestClassifier
+    _ESTIMATOR_BACKEND = "RandomForest (lightgbm not installed)"
 
 # ── project imports ────────────────────────────────────────────────────────────
 from data.fetcher import fetch_candles, ms_from_date
@@ -67,9 +74,23 @@ WARMUP_4H  = 60    # 60 × 4h = ~10 days
 WARMUP_5M  = 210   # 210 × 5m = ~17.5 hours
 WARMUP_15M = 210   # 210 × 15m = ~52.5 hours
 
-# Forest hyperparameters
-RF_PARAMS = dict(n_estimators=300, max_depth=6, min_samples_leaf=10,
-                 class_weight="balanced", n_jobs=-1, random_state=42)
+# Model factory — LightGBM preferred, RandomForest fallback
+def _make_estimator():
+    if _ESTIMATOR_BACKEND == "LightGBM":
+        return lgb.LGBMClassifier(
+            n_estimators=500,
+            learning_rate=0.05,
+            max_depth=6,
+            num_leaves=31,
+            class_weight="balanced",
+            n_jobs=-1,
+            random_state=42,
+            verbose=-1,          # suppress LightGBM training output
+        )
+    return RandomForestClassifier(
+        n_estimators=300, max_depth=6, min_samples_leaf=10,
+        class_weight="balanced", n_jobs=-1, random_state=42,
+    )
 
 # Artifact directories
 DIR_4H  = os.path.join("strategies", "TrendJudge4H")
@@ -121,6 +142,7 @@ def _inject_ext_data(strat_cls, aligned_probs: dict, suffix: str) -> None:
 def _print_header(text: str) -> None:
     print(f"\n{'=' * 60}")
     print(f"  {text}")
+    print(f"  [model backend: {_ESTIMATOR_BACKEND}]")
     print(f"{'=' * 60}")
 
 
@@ -142,7 +164,7 @@ def phase_a_train(candles_4h: np.ndarray) -> None:
         print("  [X] No data points gathered - check warmup or candle length.")
         return
 
-    train_model(data, RandomForestClassifier(**RF_PARAMS),
+    train_model(data, _make_estimator(),
                 task="classification", test_ratio=0.20,
                 save_to=DIR_4H, name="TrendJudge4H")
     print(f"  [OK] Artifacts saved to {DIR_4H}/")
@@ -166,7 +188,7 @@ def phase_b_train(candles_5m: np.ndarray) -> None:
         print("  [X] No data points gathered - check warmup or candle length.")
         return
 
-    train_model(data, RandomForestClassifier(**RF_PARAMS),
+    train_model(data, _make_estimator(),
                 task="classification", test_ratio=0.20,
                 save_to=DIR_5M, name="MomentumScout5M")
     print(f"  [OK] Artifacts saved to {DIR_5M}/")
@@ -222,7 +244,7 @@ def phase_c_train(candles_4h: np.ndarray,
         print("  [X] No data points gathered - check warmup or candle length.")
         return
 
-    train_model(data, RandomForestClassifier(**RF_PARAMS),
+    train_model(data, _make_estimator(),
                 task="classification", test_ratio=0.20,
                 save_to=DIR_15M, name="MetaTrader15M")
     print(f"  [OK] Artifacts saved to {DIR_15M}/")
@@ -233,7 +255,8 @@ def phase_c_train(candles_4h: np.ndarray,
 def run_backtest(candles_4h: np.ndarray,
                  candles_5m: np.ndarray,
                  candles_15m: np.ndarray,
-                 starting_balance: float = STARTING_BALANCE) -> dict:
+                 starting_balance: float = STARTING_BALANCE,
+                 save_reports: bool = True) -> dict:
     _print_header("Backtest — MetaTrader15M with 3-model MTF signals")
 
     # Load all 3 artifacts
@@ -266,12 +289,13 @@ def run_backtest(candles_4h: np.ndarray,
 
     result = backtest(config, routes, data_routes, candles_d, warmup_d)
     _print_results(result)
-    _save_reports(result)
+    if save_reports:
+        _save_reports(result)
     return result
 
 
 def _save_reports(result: dict) -> None:
-    """Write all 5 CSV reports into metrics/ after a backtest run."""
+    """Write all CSV reports into metrics/ after a backtest run."""
     os.makedirs("metrics", exist_ok=True)
     trades = result.get("trades", [])
 
@@ -284,6 +308,10 @@ def _save_reports(result: dict) -> None:
     _report_monthly_pnl(trades)
     _report_win_loss_summary(trades)
     _report_equity_curve(trades)
+    _report_model_quality()
+    _report_rr_analysis(trades)
+    _report_confidence_buckets(trades)
+    _report_run_summary(result)          # append-mode — never overwrites old runs
 
     print("\n─── Reports saved to metrics/")
     print("  trades.csv")
@@ -291,6 +319,10 @@ def _save_reports(result: dict) -> None:
     print("  monthly_pnl.csv")
     print("  win_loss_summary.csv")
     print("  equity_curve.csv")
+    print("  model_quality.csv")
+    print("  rr_analysis.csv")
+    print("  confidence_buckets.csv")
+    print("  run_summary.csv          ← appended (one row per run)")
 
 
 def _report_trades(trades: list) -> None:
@@ -450,6 +482,175 @@ def _report_equity_curve(trades: list) -> None:
         w.writerows(rows)
 
 
+def _report_model_quality() -> None:
+    """Read quality.json saved by train_model() and write model_quality.csv."""
+    path = os.path.join("metrics", "model_quality.csv")
+    fields = ["model", "n_features", "n_train", "n_test", "accuracy", "mcc", "accuracy_pct"]
+    rows = []
+    for model_name, directory in [("TrendJudge4H",    DIR_4H),
+                                   ("MomentumScout5M", DIR_5M),
+                                   ("MetaTrader15M",   DIR_15M)]:
+        q_path = os.path.join(directory, "quality.json")
+        try:
+            with open(q_path) as f:
+                q = json.load(f)
+            rows.append({
+                "model":        model_name,
+                "n_features":   q.get("n_features", "?"),
+                "n_train":      q.get("n_train",    0),
+                "n_test":       q.get("n_test",     0),
+                "accuracy":     round(q.get("accuracy", 0), 4),
+                "mcc":          round(q.get("mcc",      0), 4),
+                "accuracy_pct": round(q.get("accuracy", 0) * 100, 2),
+            })
+        except FileNotFoundError:
+            pass   # model not trained yet — skip silently
+
+    if rows:
+        with open(path, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            w.writerows(rows)
+
+
+def _report_rr_analysis(trades: list) -> None:
+    """Realized R:R ratio, fee drag, and breakeven win rate."""
+    wins   = [t for t in trades if t["result"] == "win"]
+    losses = [t for t in trades if t["result"] == "loss"]
+    if not wins or not losses:
+        return
+
+    avg_gross_win  = sum(t["gross_pnl"] for t in wins)   / len(wins)
+    avg_gross_loss = sum(t["gross_pnl"] for t in losses) / len(losses)   # negative
+    avg_fee_win    = sum(t["fee"]        for t in wins)   / len(wins)
+    avg_fee_loss   = sum(t["fee"]        for t in losses) / len(losses)
+    avg_net_win    = sum(t["pnl"]        for t in wins)   / len(wins)
+    avg_net_loss   = sum(t["pnl"]        for t in losses) / len(losses)  # negative
+
+    realized_rr  = avg_net_win / abs(avg_net_loss) if avg_net_loss != 0 else 0.0
+    breakeven_wr = (abs(avg_net_loss) / (avg_net_win + abs(avg_net_loss))
+                   if (avg_net_win + abs(avg_net_loss)) > 0 else 0.0)
+    total_fees   = sum(t["fee"]       for t in trades)
+    total_gross  = sum(t["gross_pnl"] for t in trades)
+    fee_drag_pct = total_fees / abs(total_gross) * 100 if total_gross != 0 else 0.0
+
+    row = {
+        "n_wins":          len(wins),
+        "n_losses":        len(losses),
+        "avg_gross_win":   round(avg_gross_win,  4),
+        "avg_gross_loss":  round(avg_gross_loss, 4),
+        "avg_fee_win":     round(avg_fee_win,    4),
+        "avg_fee_loss":    round(avg_fee_loss,   4),
+        "avg_net_win":     round(avg_net_win,    4),
+        "avg_net_loss":    round(avg_net_loss,   4),
+        "realized_rr":     round(realized_rr,    4),
+        "breakeven_wr":    round(breakeven_wr,   4),
+        "total_fees":      round(total_fees,     2),
+        "fee_drag_pct":    round(fee_drag_pct,   2),
+    }
+    path = os.path.join("metrics", "rr_analysis.csv")
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(row.keys()))
+        w.writeheader()
+        w.writerow(row)
+
+
+def _report_confidence_buckets(trades: list) -> None:
+    """Win rate and net PnL broken down by model confidence at entry."""
+    edges  = [0.60, 0.65, 0.70, 0.75, 0.80, 1.01]
+    labels = ["0.60-0.65", "0.65-0.70", "0.70-0.75", "0.75-0.80", "0.80+"]
+    buckets = {lb: {"wins": 0, "losses": 0, "pnl": 0.0, "fees": 0.0}
+               for lb in labels}
+
+    for t in trades:
+        conf = max(t["prob_up_at_entry"], t["prob_dn_at_entry"])
+        for i, lb in enumerate(labels):
+            if edges[i] <= conf < edges[i + 1]:
+                b = buckets[lb]
+                b["wins"]   += (1 if t["result"] == "win" else 0)
+                b["losses"] += (0 if t["result"] == "win" else 1)
+                b["pnl"]    += t["pnl"]
+                b["fees"]   += t["fee"]
+                break
+
+    rows = []
+    for lb in labels:
+        b = buckets[lb]
+        n = b["wins"] + b["losses"]
+        rows.append({
+            "confidence_bucket": lb,
+            "n_trades":          n,
+            "wins":              b["wins"],
+            "losses":            b["losses"],
+            "win_rate":          round(b["wins"] / n, 4) if n > 0 else 0.0,
+            "net_pnl":           round(b["pnl"],  2),
+            "total_fees":        round(b["fees"], 2),
+        })
+
+    path = os.path.join("metrics", "confidence_buckets.csv")
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=[
+            "confidence_bucket", "n_trades", "wins", "losses",
+            "win_rate", "net_pnl", "total_fees",
+        ])
+        w.writeheader()
+        w.writerows(rows)
+
+
+def _report_run_summary(result: dict) -> None:
+    """
+    Append one row per backtest run to run_summary.csv.
+    Never overwrites — old runs are preserved for version comparison.
+    """
+    from strategies.MetaTrader15M import MetaTrader15M as _MT
+
+    m      = result.get("metrics", {})
+    trades = result.get("trades", [])
+    wins   = [t for t in trades if t["result"] == "win"]
+    losses = [t for t in trades if t["result"] == "loss"]
+
+    avg_net_win  = sum(t["pnl"] for t in wins)   / len(wins)   if wins   else 0.0
+    avg_net_loss = sum(t["pnl"] for t in losses) / len(losses) if losses else 0.0
+    realized_rr  = avg_net_win / abs(avg_net_loss) if avg_net_loss != 0 else 0.0
+    total_fees   = sum(t["fee"] for t in trades)
+
+    # Read model MCC values from quality.json files
+    def _read_mcc(directory):
+        try:
+            with open(os.path.join(directory, "quality.json")) as f:
+                return json.load(f).get("mcc", None)
+        except FileNotFoundError:
+            return None
+
+    row = {
+        "run_time":             datetime.utcnow().strftime("%Y-%m-%d %H:%M"),
+        "model_backend":        _ESTIMATOR_BACKEND,
+        "confidence_threshold": _MT.ML_LONG_THRESHOLD,
+        "n_trades":             m.get("total", 0),
+        "win_rate":             round(m.get("win_rate", 0), 4),
+        "net_pnl":              round(m.get("net_profit", 0), 2),
+        "net_pct":              round(m.get("net_profit_percentage", 0), 4),
+        "sharpe":               round(m.get("sharpe_ratio", 0), 4),
+        "max_dd_pct":           round(m.get("max_drawdown_pct", 0), 4),
+        "avg_net_win":          round(avg_net_win,  4),
+        "avg_net_loss":         round(avg_net_loss, 4),
+        "realized_rr":          round(realized_rr,  4),
+        "total_fees":           round(total_fees,   2),
+        "mcc_4h":               _read_mcc(DIR_4H),
+        "mcc_5m":               _read_mcc(DIR_5M),
+        "mcc_15m":              _read_mcc(DIR_15M),
+    }
+
+    path   = os.path.join("metrics", "run_summary.csv")
+    fields = list(row.keys())
+    write_header = not os.path.exists(path)
+    with open(path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        if write_header:
+            w.writeheader()
+        w.writerow(row)
+
+
 def _print_results(result: dict) -> None:
     m = result.get("metrics", {})
     cb = "HIT" if m.get("circuit_breaker_hit") else "not triggered"
@@ -469,11 +670,198 @@ def _print_results(result: dict) -> None:
   Bars paused (consec loss)  {m.get('consec_paused', 0)}
 
 ─── Execution
-  Fees                       0.10%/side
-  Slippage                   0.05%/fill
+  Fees                       0.26%/side  (Kraken taker)
+  Slippage                   0.10%/fill  (Kraken BTC/USD)
   Position sizing            1% balance / stop_dist  (max 5%)
   Progressive sizing         ×0.5 at DD>5%  ×0.25 at DD>10%
   Entry timing               next-bar open  (look-ahead free)
+""")
+
+
+# ── Walk-forward helpers ───────────────────────────────────────────────────────
+
+def _ms_from_ym(year: int, month: int) -> int:
+    """Start-of-month timestamp in milliseconds (UTC)."""
+    from datetime import timezone
+    return int(datetime(year, month, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def _ym_label(ts_ms: int) -> str:
+    """Format a timestamp as 'YYYY-MM'."""
+    from datetime import timezone
+    return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m")
+
+
+def _slice_candles(arr: np.ndarray, start_ms: int, end_ms: int) -> np.ndarray:
+    """Return rows where start_ms <= timestamp < end_ms."""
+    mask = (arr[:, 0] >= start_ms) & (arr[:, 0] < end_ms)
+    return arr[mask]
+
+
+def _prepend_warmup(arr: np.ndarray, test_start_ms: int,
+                    test_end_ms: int, warmup_n: int) -> np.ndarray:
+    """
+    Return the last *warmup_n* bars before test_start_ms concatenated with
+    the test-period bars.  The first warmup_n rows of the result will be used
+    as indicator warmup by the backtest engine; only the remainder are traded.
+    """
+    pre  = arr[arr[:, 0] < test_start_ms][-warmup_n:]
+    test = arr[(arr[:, 0] >= test_start_ms) & (arr[:, 0] < test_end_ms)]
+    if len(pre) == 0 or len(test) == 0:
+        return np.empty((0, 6))
+    return np.vstack([pre, test])
+
+
+def run_walk_forward(candles_4h: np.ndarray,
+                     candles_5m: np.ndarray,
+                     candles_15m: np.ndarray,
+                     train_months: int = 12,
+                     step_months:  int = 1,
+                     starting_balance: float = STARTING_BALANCE) -> list:
+    """
+    Rolling walk-forward: train on *train_months* of data, test on the next
+    *step_months*, slide forward, repeat.
+
+    Each fold:
+      1. Trains all 3 models on the training slice.
+      2. Runs a backtest on the test slice (with warmup prefix for indicators).
+      3. Prints a one-line fold summary.
+
+    Results saved to metrics/walk_forward.csv.
+    """
+    from datetime import timezone
+
+    _print_header(f"Walk-Forward  (train={train_months}mo  step={step_months}mo)")
+
+    # Build sorted list of month-start timestamps from the 15M candle range
+    dt_first = datetime.fromtimestamp(float(candles_15m[0,  0]) / 1000, tz=timezone.utc)
+    dt_last  = datetime.fromtimestamp(float(candles_15m[-1, 0]) / 1000, tz=timezone.utc)
+
+    month_starts = []
+    y, m = dt_first.year, dt_first.month
+    while (y, m) <= (dt_last.year, dt_last.month):
+        month_starts.append(_ms_from_ym(y, m))
+        m += 1
+        if m > 12:
+            m, y = 1, y + 1
+
+    n_months = len(month_starts)
+    need     = train_months + step_months + 1
+    if n_months < need:
+        print(f"  [X] Need {need} months of data, have {n_months}. "
+              f"Re-run with an earlier --start date.")
+        return []
+
+    fold_results = []
+    fold = 0
+
+    for i in range(0, n_months - train_months, step_months):
+        if i + train_months >= n_months:
+            break
+
+        tr_start_ms = month_starts[i]
+        tr_end_ms   = month_starts[i + train_months]
+        te_end_idx  = i + train_months + step_months
+        te_end_ms   = (month_starts[te_end_idx]
+                       if te_end_idx < n_months
+                       else int(candles_15m[-1, 0]) + 1)
+
+        fold += 1
+        print(f"\n{'─' * 60}")
+        print(f"  Fold {fold}  |  train {_ym_label(tr_start_ms)} → {_ym_label(tr_end_ms)}"
+              f"  |  test {_ym_label(tr_end_ms)}")
+        print(f"{'─' * 60}")
+
+        # ── slice training candles ────────────────────────────────────────────
+        tr_4h  = _slice_candles(candles_4h,  tr_start_ms, tr_end_ms)
+        tr_5m  = _slice_candles(candles_5m,  tr_start_ms, tr_end_ms)
+        tr_15m = _slice_candles(candles_15m, tr_start_ms, tr_end_ms)
+
+        min_bars = WARMUP_15M + 100
+        if len(tr_15m) < min_bars:
+            print(f"  [skip] Training slice too small "
+                  f"({len(tr_15m)} 15M bars < {min_bars} required).")
+            continue
+
+        # ── train all 3 phases on this window ────────────────────────────────
+        phase_a_train(tr_4h)
+        phase_b_train(tr_5m)
+        phase_c_train(tr_4h, tr_5m, tr_15m)
+
+        # ── build test arrays with warmup prefix ──────────────────────────────
+        bt_4h  = _prepend_warmup(candles_4h,  tr_end_ms, te_end_ms, WARMUP_4H)
+        bt_5m  = _prepend_warmup(candles_5m,  tr_end_ms, te_end_ms, WARMUP_5M)
+        bt_15m = _prepend_warmup(candles_15m, tr_end_ms, te_end_ms, WARMUP_15M)
+
+        test_bars = len(bt_15m) - WARMUP_15M
+        if test_bars < 10:
+            print(f"  [skip] Test slice too small ({test_bars} trading bars).")
+            continue
+
+        # ── backtest on test period (no CSV reports per fold) ─────────────────
+        result = run_backtest(bt_4h, bt_5m, bt_15m,
+                              starting_balance=starting_balance,
+                              save_reports=False)
+        mets = result.get("metrics", {})
+
+        fold_results.append({
+            "fold":        fold,
+            "train_start": _ym_label(tr_start_ms),
+            "train_end":   _ym_label(tr_end_ms),
+            "test_month":  _ym_label(tr_end_ms),
+            "test_bars":   test_bars,
+            "n_trades":    mets.get("total", 0),
+            "win_rate":    round(mets.get("win_rate", 0), 4),
+            "net_pnl":     round(mets.get("net_profit", 0), 2),
+            "net_pct":     round(mets.get("net_profit_percentage", 0), 4),
+            "sharpe":      round(mets.get("sharpe_ratio", 0), 4),
+            "max_dd_pct":  round(mets.get("max_drawdown_pct", 0), 4),
+            "circuit_hit": int(mets.get("circuit_breaker_hit", False)),
+        })
+
+        pnl_sign = "+" if mets.get("net_profit", 0) >= 0 else ""
+        print(f"  -> trades={mets.get('total', 0):>3}  "
+              f"win={mets.get('win_rate', 0):.1%}  "
+              f"pnl=${pnl_sign}{mets.get('net_profit', 0):.2f}  "
+              f"sharpe={mets.get('sharpe_ratio', 0):.2f}")
+
+    _save_walk_forward_report(fold_results)
+    _print_walk_forward_summary(fold_results)
+    return fold_results
+
+
+def _save_walk_forward_report(fold_results: list) -> None:
+    if not fold_results:
+        return
+    os.makedirs("metrics", exist_ok=True)
+    path   = os.path.join("metrics", "walk_forward.csv")
+    fields = ["fold", "train_start", "train_end", "test_month", "test_bars",
+              "n_trades", "win_rate", "net_pnl", "net_pct",
+              "sharpe", "max_dd_pct", "circuit_hit"]
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(fold_results)
+    print(f"\n  Walk-forward report → metrics/walk_forward.csv")
+
+
+def _print_walk_forward_summary(fold_results: list) -> None:
+    if not fold_results:
+        return
+    n          = len(fold_results)
+    profitable = sum(1 for r in fold_results if r["net_pnl"] > 0)
+    avg_pnl    = sum(r["net_pnl"]   for r in fold_results) / n
+    avg_wr     = sum(r["win_rate"]  for r in fold_results) / n
+    avg_sharpe = sum(r["sharpe"]    for r in fold_results) / n
+    avg_dd     = sum(r["max_dd_pct"] for r in fold_results) / n
+    sign       = "+" if avg_pnl >= 0 else ""
+    print(f"""
+─── Walk-Forward Summary  ({n} folds)
+  Profitable folds           {profitable}/{n}  ({profitable/n:.0%})
+  Avg monthly net PnL        ${sign}{avg_pnl:.2f}
+  Avg win rate               {avg_wr:.1%}
+  Avg Sharpe                 {avg_sharpe:.2f}
+  Avg max drawdown           {avg_dd:.2f}%
 """)
 
 
@@ -519,9 +907,14 @@ def main():
                         help="Download start date YYYY-MM-DD (default: 2022-01-01)")
     parser.add_argument("--balance", type=float, default=STARTING_BALANCE,
                         help="Starting balance for backtest (default: 10000)")
-    parser.add_argument("--mode",    choices=["train", "backtest", "data"],
+    parser.add_argument("--mode",    choices=["train", "backtest", "data", "walk-forward"],
                         default="train",
-                        help="train=full pipeline, backtest=deploy only, data=download summary")
+                        help="train=full pipeline, backtest=deploy only, "
+                             "data=download summary, walk-forward=rolling retrain+test")
+    parser.add_argument("--train-months", type=int, default=12,
+                        help="Walk-forward: months of training data per fold (default: 12)")
+    parser.add_argument("--step-months",  type=int, default=1,
+                        help="Walk-forward: months to advance each fold (default: 1)")
     parser.add_argument("--refresh-cache", action="store_true",
                         help="Ignore disk cache and re-download from Binance")
     args = parser.parse_args()
@@ -537,6 +930,13 @@ def main():
         print(f"\n  4H bars  : {len(candles_4h):,}")
         print(f"  5M bars  : {len(candles_5m):,}")
         print(f"  15M bars : {len(candles_15m):,}")
+        return
+
+    if args.mode == "walk-forward":
+        run_walk_forward(candles_4h, candles_5m, candles_15m,
+                         train_months=args.train_months,
+                         step_months=args.step_months,
+                         starting_balance=args.balance)
         return
 
     if args.mode == "train":

@@ -12,6 +12,7 @@ Candle column layout (Jesse format):
 """
 
 import bisect
+import json
 import os
 import pickle
 from datetime import date as _date, datetime as _datetime
@@ -22,11 +23,13 @@ from sklearn.metrics import accuracy_score, matthews_corrcoef
 from jesse_lite.strategies import predict_proba_stable
 
 # ── Backtest execution parameters ─────────────────────────────────────────────
-# These reflect realistic crypto exchange conditions (Binance spot/futures).
-# Override by passing kwargs to backtest() — see function signature.
+# Kraken spot fees (0–$10k 30-day volume tier, XBT/USD pair).
+# Taker: 0.26%  Maker: 0.16%  — using taker as the conservative default.
+# Slippage bumped to 0.10% to reflect Kraken's thinner BTC/USD order book
+# vs Binance's BTC/USDT book.
 
-FEE_PCT    = 0.001    # 0.10% per side (Binance maker/taker fee)
-SLIPPAGE   = 0.0005   # 0.05% slippage on fill — conservative estimate
+FEE_PCT    = 0.0026   # 0.26% per side — Kraken taker fee (lowest volume tier)
+SLIPPAGE   = 0.001    # 0.10% slippage on fill — Kraken BTC/USD conservative estimate
 
 # ── Risk management parameters ────────────────────────────────────────────────
 
@@ -200,6 +203,19 @@ def train_model(data, estimator, task: str,
     with open(os.path.join(save_to, "model.pkl"),         "wb") as f: pickle.dump(estimator,  f)
     with open(os.path.join(save_to, "scaler.pkl"),        "wb") as f: pickle.dump(scaler,     f)
     with open(os.path.join(save_to, "feature_names.pkl"), "wb") as f: pickle.dump(feat_names, f)
+
+    # Save quality metrics so reports can read them without re-running inference
+    quality = {
+        "name":     name,
+        "accuracy": acc,
+        "mcc":      mcc,
+        "n_train":  split,
+        "n_test":   len(X) - split,
+        "n_features": len(feat_names),
+        "classes":  sorted(set(y.tolist())),
+    }
+    with open(os.path.join(save_to, "quality.json"), "w") as f:
+        json.dump(quality, f, indent=2)
 
     if verbose:
         print(f"  [train] Artefacts saved → '{save_to}/'")

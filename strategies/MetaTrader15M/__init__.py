@@ -39,15 +39,17 @@ class MetaTrader15M(Strategy):
                                  AND prob(-1) > prob(+1) × 1.2
 
     Barrier calibration:
-      ATR_MULTIPLIER   = 2.0
+      SL_MULTIPLIER    = 1.5  (stop  = ATR × 1.5)
+      TP_MULTIPLIER    = 3.0  (target = ATR × 3.0 → 2:1 R:R)
       vertical_barrier = 20   (~5 hours at 15M/bar)
     """
 
-    ML_LONG_THRESHOLD  = 0.45
-    ML_SHORT_THRESHOLD = 0.45
+    ML_LONG_THRESHOLD  = 0.60   # only trade when prob(long)  > 60% — reduces fee drag
+    ML_SHORT_THRESHOLD = 0.60   # only trade when prob(short) > 60%
     vertical_barrier   = 20       # ~5 hours at 15M/bar
     MIN_DISTANCE_PCT   = 0.01
-    ATR_MULTIPLIER     = 2.0
+    SL_MULTIPLIER      = 1.5      # stop-loss  = ATR × 1.5  (tighter)
+    TP_MULTIPLIER      = 3.0      # take-profit = ATR × 3.0  (wider → 2:1 R:R)
 
     # gather-mode state
     _features_recorded = False
@@ -62,10 +64,16 @@ class MetaTrader15M(Strategy):
     _ext_data: dict = {}
 
     @property
-    def _distance(self) -> float:
-        atr_dist    = ta.atr(self.candles) * self.ATR_MULTIPLIER
-        price_floor = self.price * self.MIN_DISTANCE_PCT
-        return max(atr_dist, price_floor)
+    def _sl_distance(self) -> float:
+        """Stop-loss distance: ATR × 1.5, floored at 1% of price."""
+        return max(ta.atr(self.candles) * self.SL_MULTIPLIER,
+                   self.price * self.MIN_DISTANCE_PCT)
+
+    @property
+    def _tp_distance(self) -> float:
+        """Take-profit distance: ATR × 3.0 (2:1 R:R vs stop-loss)."""
+        return max(ta.atr(self.candles) * self.TP_MULTIPLIER,
+                   self.price * self.MIN_DISTANCE_PCT * 2)
 
     def ml_features(self) -> dict:
         """
@@ -104,11 +112,6 @@ class MetaTrader15M(Strategy):
         ts  = int(self.candles[-1, 0])
         ext = self.__class__._ext_data.get(ts, {})
 
-        # 15M candle-based cross-asset features
-        vix_norm  = (float(ext.get("vix",    20.0)) - 20.0) / 20.0
-        btc_rs    =  float(ext.get("btc_rs",  0.0))
-        earn_dist =  1.0   # always 1.0 for crypto
-
         high_arr  = self.candles[:, 3].astype(float)
         low_arr   = self.candles[:, 4].astype(float)
         n_vwap    = min(20, len(closes))
@@ -132,11 +135,9 @@ class MetaTrader15M(Strategy):
         prob_neutral_5m = float(ext.get("prob_neutral_5m", 1 / 3))
 
         return {
-            # ── 17 candle features ─────────────────────────────────────────────
+            # ── 14 candle features ─────────────────────────────────────────────
             "adx_centered":    (float(ta.adx(self.candles)) - 25) / 25,
             "atr_pct":         atr / price,
-            "btc_rs":          btc_rs,
-            "earn_dist":       earn_dist,
             "ema21_50_ratio":  (ema21 - ema50) / ema50,
             "ema9_21_ratio":   (ema9  - ema21) / ema21,
             "ema9_dist":       (price - ema9)  / ema9,
@@ -147,7 +148,6 @@ class MetaTrader15M(Strategy):
             "pvt_5":           pvt_5,
             "rsi_centered":    (float(ta.rsi(self.candles)) - 50) / 50,
             "supertrend_dist": (price - ta.supertrend(self.candles).trend) / atr,
-            "vix_norm":        vix_norm,
             "volume_ratio":    volume_ratio,
             "vwap_dist":       vwap_dist,
             # ── 6 probability features from sub-models ─────────────────────────
@@ -177,17 +177,15 @@ class MetaTrader15M(Strategy):
 
     def go_long(self) -> None:
         entry = self.price
-        dist  = self._distance
         self.buy         = 1.0, entry
-        self.stop_loss   = 1.0, entry - dist
-        self.take_profit = 1.0, entry + dist
+        self.stop_loss   = 1.0, entry - self._sl_distance
+        self.take_profit = 1.0, entry + self._tp_distance
 
     def go_short(self) -> None:
         entry = self.price
-        dist  = self._distance
         self.sell        = 1.0, entry
-        self.stop_loss   = 1.0, entry + dist
-        self.take_profit = 1.0, entry - dist
+        self.stop_loss   = 1.0, entry + self._sl_distance
+        self.take_profit = 1.0, entry - self._tp_distance
 
     def before(self) -> None:
         if self.ml_mode != "gather":
@@ -195,8 +193,8 @@ class MetaTrader15M(Strategy):
 
         if not self._features_recorded:
             self.record_features(self.ml_features())
-            self._barrier_upper     = self.price + self._distance
-            self._barrier_lower     = self.price - self._distance
+            self._barrier_upper     = self.price + self._tp_distance
+            self._barrier_lower     = self.price - self._sl_distance
             self._record_index      = self.index
             self._features_recorded = True
             return

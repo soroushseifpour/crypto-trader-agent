@@ -15,7 +15,7 @@ class MomentumScout5M(Strategy):
     Output probabilities (prob_up_5m, prob_dn_5m, prob_neutral_5m) are
     consumed as features by MetaTrader15M. This model does NOT open trades.
 
-    Features (9 — focused on micro momentum and volume):
+    Features (12 — focused on micro momentum, volume, and bar-level pressure):
       rsi_centered  (RSI − 50) / 50
       log_return_1  log(close[-1] / close[-2])          — single-bar momentum
       log_return_3  log(close[-1] / close[-4])          — 15-min momentum view
@@ -25,6 +25,9 @@ class MomentumScout5M(Strategy):
       atr_pct       ATR / price                         — micro volatility regime
       keltner_pos   (price − lower) / channel_width     — breakout detection
       vwap_dist     (price − VWAP_20) / price           — distance from 5M VWAP
+      body_pct      (close − low) / (high − low)        — bar buy/sell pressure proxy
+      price_accel   log_return_1 − log_return_1_prev    — momentum acceleration
+      vol_accel     (vol[-1] / vol[-2]) − 1             — volume acceleration
 
     Barrier calibration:
       ATR_MULTIPLIER   = 1.5   (tighter on 5M — momentum windows are short)
@@ -60,6 +63,19 @@ class MomentumScout5M(Strategy):
         log_ret1 = float(np.log(closes[-1] / closes[-2])) if closes[-2] != 0 else 0.0
         log_ret3 = float(np.log(closes[-1] / closes[-4])) if len(closes) >= 4 and closes[-4] != 0 else 0.0
 
+        # Price acceleration: change in 1-bar return vs previous bar
+        # Positive = momentum building; negative = momentum fading
+        log_ret1_prev = float(np.log(closes[-2] / closes[-3])) if len(closes) >= 3 and closes[-3] != 0 else 0.0
+        price_accel   = log_ret1 - log_ret1_prev
+
+        # Bar close position [0..1]: proxy for buy/sell pressure within the bar
+        # 1.0 = closed at high (strong buying); 0.0 = closed at low (strong selling)
+        bar_range  = float(high_arr[-1] - low_arr[-1])
+        body_pct   = float((closes[-1] - low_arr[-1]) / bar_range) if bar_range > 1e-9 else 0.5
+
+        # Volume acceleration: this bar's volume vs previous bar's volume
+        vol_accel  = float(vol_arr[-1] / vol_arr[-2] - 1.0) if len(vol_arr) >= 2 and vol_arr[-2] > 0 else 0.0
+
         avg_vol      = float(np.mean(vol_arr[-20:])) if len(vol_arr) >= 20 else float(np.mean(vol_arr))
         avg_vol      = avg_vol if avg_vol > 0 else 1.0
         volume_ratio = float(vol_arr[-1]) / avg_vol - 1.0
@@ -88,12 +104,15 @@ class MomentumScout5M(Strategy):
 
         return {
             "atr_pct":      atr / price,
+            "body_pct":     body_pct,
             "ema9_dist":    (price - ema9) / ema9,
             "keltner_pos":  (price - keltner.lowerband) / kelt_w,
             "log_return_1": log_ret1,
             "log_return_3": log_ret3,
+            "price_accel":  price_accel,
             "pvt_3":        pvt_3,
             "rsi_centered": (float(ta.rsi(self.candles)) - 50) / 50,
+            "vol_accel":    vol_accel,
             "volume_ratio": volume_ratio,
             "vwap_dist":    vwap_dist,
         }
